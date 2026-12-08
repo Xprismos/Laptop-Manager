@@ -70,6 +70,9 @@ async function initDB() {
 
 
 
+  for (const [name,type] of [['offline_reason','TEXT'],['rotation_pending','INTEGER DEFAULT 0']]) {
+    if (!database.prepare('PRAGMA table_info(laptops)').all().some(c=>c.name===name)) database.exec(`ALTER TABLE laptops ADD COLUMN ${name} ${type}`);
+  }
   database.exec(`CREATE TABLE IF NOT EXISTS agent_connection_history (id INTEGER PRIMARY KEY, rustdesk_id TEXT NOT NULL, event TEXT NOT NULL, recorded_at TEXT NOT NULL)`);
   console.log("✅ DB initialized");
 }
@@ -97,7 +100,7 @@ const GROUP_CHAT_ID = parseInt(process.env.GROUP_CHAT_ID);
 const GROUP_CHAT_ID_2 = -1003657694389;
 const EXPERT_GROUP_CHAT_ID = parseInt(process.env.EXPERT_GROUP_CHAT_ID);
 const ADMIN_HELP_GROUP_ID = -1003970027998;
-const ADMIN_IDS = [1302705638, 1532807099, 2117559048];
+const ADMIN_IDS = [1302705638, 1532807099, 2117559048 ];
 const SUPER_ADMIN_IDS = [2117559048, 1302705638 ]; // Add super admin user IDs here
 const pendingChecks = {};
 const missedChecks = {};
@@ -127,6 +130,7 @@ const ready = (async () => {
   `);
   await db().run(`CREATE TABLE IF NOT EXISTS laptop_details (laptop_id INTEGER PRIMARY KEY, websites TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT '')`);
   await db().run(`UPDATE laptops SET agent_connected = 0`);
+  await db().run(`UPDATE laptops SET status='offline',offline_reason='agent' WHERE advanced_security=1 AND status IN ('available','assigned')`);
   console.log("🤖 Bot running");
 })();
 
@@ -155,12 +159,15 @@ relay.onAgentConnect = async (rustdesk_id, password) => {
   await db().run(`INSERT INTO agent_connection_history(rustdesk_id,event,recorded_at) VALUES (?,'connected',?)`,[rustdesk_id,now]);
   const l=await db().get(`SELECT name FROM laptops WHERE rustdesk_id=? AND assigned_to IS NOT NULL`,[rustdesk_id]);
   if(l)await bot.sendMessage(ADMIN_HELP_GROUP_ID,`🟢 Assigned laptop ${l.name}: agent connected`).catch(()=>{});
+  await recoverAgentLaptops(rustdesk_id);
   console.log(`✅ Agent registered in DB: ${rustdesk_id}`);
 };
 
 relay.onAgentDisconnect = async (rustdesk_id) => {
   await ready;
+  if (relay.isConnected(rustdesk_id)) return;
   await db().run(`UPDATE laptops SET agent_connected = 0 WHERE rustdesk_id = ?`, [rustdesk_id]);
+  await db().run(`UPDATE laptops SET status='offline',offline_reason='agent' WHERE rustdesk_id=? AND advanced_security=1 AND status IN ('available','assigned')`,[rustdesk_id]);
   await db().run(`INSERT INTO agent_connection_history(rustdesk_id,event,recorded_at) VALUES (?,'disconnected',?)`,[rustdesk_id,new Date().toISOString()]);
   const l=await db().get(`SELECT name FROM laptops WHERE rustdesk_id=? AND assigned_to IS NOT NULL`,[rustdesk_id]);
   if(l)await bot.sendMessage(ADMIN_HELP_GROUP_ID,`⚠️ Assigned laptop ${l.name}: agent disconnected`).catch(()=>{});
@@ -171,7 +178,7 @@ relay.onAgentDisconnect = async (rustdesk_id) => {
 
 const normalKeyboard = {
   reply_markup: {
-    keyboard: [["Request Laptop"], ["My Laptop"], ["About Laptop"], ["Return Laptop"], ["View Queue"], ["Admin Help"], ["Admin Controls"]],
+    keyboard: [["📥 Request Laptop"], ["💻 My Laptop"], ["ℹ️ About Laptop"], ["📤 Return Laptop"], ["📋 View Queue"], ["🆘 Admin Help"], ["🛠️ Admin Controls"]],
     resize_keyboard: true,
     persistent: true
   }
@@ -179,7 +186,7 @@ const normalKeyboard = {
 
 const expertKeyboard = {
   reply_markup: {
-    keyboard: [["Choose a Laptop"], ["My Laptop"], ["About Laptop"], ["Return Laptop"]],
+    keyboard: [["🖥️ Choose a Laptop"], ["💻 My Laptop"], ["ℹ️ About Laptop"], ["📤 Return Laptop"]],
     resize_keyboard: true,
     persistent: true
   }
@@ -311,10 +318,10 @@ async function detailsList(userId, page=0, query="") {
   const all = (await db().all(`SELECT * FROM laptops ORDER BY name`)).filter(l=>l.name.toLowerCase().includes(query.toLowerCase()));
   page=Math.max(0,Math.min(page,Math.ceil(all.length/15)-1));
   adminState[userId]={action:"details_list",query};
-  const rows=all.slice(page*15,page*15+15).map(l=>[{text:`${l.name} (${l.status})`,callback_data:`details_pick_${l.id}`}]);
-  const nav=[];if(page>0)nav.push({text:"Back",callback_data:`details_page_${page-1}`});if((page+1)*15<all.length)nav.push({text:"Next",callback_data:`details_page_${page+1}`});if(nav.length)rows.push(nav);
+  const rows=all.slice(page*15,page*15+15).map(l=>[{text:`${({available:"🟢",assigned:"💻",offline:"🔴",stasis:"📦"})[l.status] || "💻"} ${l.name} (${l.status})`,callback_data:`details_pick_${l.id}`}]);
+  const nav=[];if(page>0)nav.push({text:"⬅️ Back",callback_data:`details_page_${page-1}`});if((page+1)*15<all.length)nav.push({text:"➡️ Next",callback_data:`details_page_${page+1}`});if(nav.length)rows.push(nav);
   rows.push([{text:"🔍 Search",callback_data:"details_search"}],cancelButton);
-  return bot.sendMessage(userId,`Laptop Details (${all.length} matches)`,{reply_markup:{inline_keyboard:rows}});
+  return bot.sendMessage(userId,`📝 Laptop Details (${all.length} matches)`,{reply_markup:{inline_keyboard:rows}});
 }
 async function rotate(laptop) {
   if (!laptop.advanced_security) return null;
@@ -338,7 +345,7 @@ async function assignLaptopToUser(laptop,userId,username,groupChatId,allowStasis
     claimed=true;
     const password=await rotate(laptop);
     const details=await laptopDetails(laptop);
-    await bot.sendMessage(userId,`🖥 You have been assigned: ${laptop.name}\n${password?`RustDesk ID: ${laptop.rustdesk_id}\nPassword: ${password}\n\n`:""}${details}`,{protect_content:true});
+    await bot.sendMessage(userId,`🖥 You have been assigned: ${laptop.name}\n${password?`🆔 RustDesk ID: ${laptop.rustdesk_id}\n🔑 Password: ${password}\n\n`:""}${details}`,{protect_content:false});
     await db().run(`INSERT INTO laptop_logs (laptop_id,laptop_name,user_id,username,action,action_time) VALUES (?,?,?,?, 'assigned',?)`,[laptop.id,laptop.name,userId,username,now]);
     await db().run(`DELETE FROM queue WHERE user_id=?`,[userId]);
     claimed=false;
@@ -346,18 +353,39 @@ async function assignLaptopToUser(laptop,userId,username,groupChatId,allowStasis
     if(group==='normal')await bot.sendMessage(groupChatId===GROUP_CHAT_ID?GROUP_CHAT_ID_2:GROUP_CHAT_ID,`✅ ${username} has been assigned: ${laptop.name}`).catch(()=>{});
     return true;
   } catch(e) {
-    if(claimed)await db().run(`UPDATE laptops SET status='offline' WHERE id=?`,[laptop.id]);
+    if(claimed)await db().run(`UPDATE laptops SET status='offline',offline_reason='agent',rotation_pending=1,assigned_to=NULL,assigned_username=NULL,assigned_at=NULL WHERE id=?`,[laptop.id]);
     await bot.sendMessage(groupChatId,`⚠️ Assignment could not be completed. Contact an admin.`).catch(()=>{});return false;
   } finally {laptopLocks.delete(laptop?.id);workerLocks.delete(userId);}
+}
+async function recoverAgentLaptops(id) {
+  for (const l of await db().all(`SELECT * FROM laptops WHERE rustdesk_id=? AND status='offline' AND offline_reason='agent'`,[id])) {
+    if(laptopLocks.has(l.id)) continue;
+    laptopLocks.add(l.id);
+    try {
+      const current=await db().get(`SELECT * FROM laptops WHERE id=?`,[l.id]);
+      if(current.status!=='offline'||current.offline_reason!=='agent'||!relay.isConnected(id))continue;
+      const other=current.assigned_to && await db().get(`SELECT id FROM laptops WHERE assigned_to=? AND id<>? AND status='assigned'`,[current.assigned_to,current.id]);
+      if(other) await db().run(`UPDATE laptops SET assigned_to=NULL,assigned_username=NULL,assigned_at=NULL,rotation_pending=1 WHERE id=?`,[l.id]);
+      if(other||current.rotation_pending||!current.assigned_to) await rotate(current);
+      if(!relay.isConnected(id))continue;
+      await db().run(`UPDATE laptops SET status=CASE WHEN assigned_to IS NOT NULL THEN 'assigned' WHEN group_type='stasis' THEN 'stasis' ELSE 'available' END,offline_reason=NULL,rotation_pending=0 WHERE id=? AND offline_reason='agent'`,[l.id]);
+    } catch(e) { console.error('Agent recovery failed',l.id,e.message); await bot.sendMessage(ADMIN_HELP_GROUP_ID,`⚠️ ${l.name}: recovery failed; remains offline`).catch(()=>{}); }
+    finally { laptopLocks.delete(l.id); }
+  }
 }
 async function handleLaptopReturn(laptop,groupChatId) {
   if(laptopLocks.has(laptop.id))throw new Error('Laptop busy');laptopLocks.add(laptop.id);
   try {
     const current=await db().get(`SELECT * FROM laptops WHERE id=?`,[laptop.id]);
-    if(!current||current.assigned_to!==laptop.assigned_to)throw new Error('Assignment changed');
-    try{await rotate(current);}catch(e){await db().run(`UPDATE laptops SET status='offline' WHERE id=?`,[laptop.id]);await bot.sendMessage(ADMIN_HELP_GROUP_ID,`⚠️ ${laptop.name}: access rotation failed; quarantined offline`).catch(()=>{});throw e;}
-    await db().run(`INSERT INTO laptop_logs (laptop_id,laptop_name,user_id,username,action,action_time) VALUES (?,?,?,?, 'returned',?)`,[laptop.id,laptop.name,laptop.assigned_to,laptop.assigned_username,new Date().toISOString()]);
-    await db().run(`UPDATE laptops SET status='available',assigned_to=NULL,assigned_username=NULL,assigned_at=NULL WHERE id=?`,[laptop.id]);
+    if(!current||current.assigned_to!==laptop.assigned_to||!current.assigned_to)throw new Error('Assignment changed');
+    database.transaction(()=>{
+      database.prepare(`INSERT INTO laptop_logs (laptop_id,laptop_name,user_id,username,action,action_time) VALUES (?,?,?,?, 'returned',?)`).run(laptop.id,laptop.name,laptop.assigned_to,laptop.assigned_username,new Date().toISOString());
+      database.prepare(`UPDATE laptops SET status='offline',offline_reason=CASE WHEN offline_reason='manual' THEN 'manual' ELSE 'agent' END,rotation_pending=?,assigned_to=NULL,assigned_username=NULL,assigned_at=NULL WHERE id=?`).run(current.advanced_security?1:0,laptop.id);
+    })();
+    try {
+      await rotate(current);
+      await db().run(`UPDATE laptops SET rotation_pending=0,status=CASE WHEN offline_reason='manual' THEN 'offline' WHEN group_type='stasis' THEN 'stasis' ELSE 'available' END,offline_reason=CASE WHEN offline_reason='manual' THEN 'manual' ELSE NULL END WHERE id=?`,[laptop.id]);
+    } catch(e) { await bot.sendMessage(ADMIN_HELP_GROUP_ID,`⚠️ ${laptop.name}: returned; password rotation pending`).catch(()=>{}); }
   } finally {laptopLocks.delete(laptop.id);}
 }
 
@@ -448,8 +476,8 @@ bot.onText(/\/start/, async (msg) => {
   const chatId = msg.chat.id;
   const groupType = await getGroupType(chatId);
   if (msg.chat.type === "private") return bot.sendMessage(chatId, "👋 Welcome! Please use the group chat to interact with the bot.");
-  if (groupType === "expert" || (groupType && groupType.startsWith("cg_"))) return bot.sendMessage(chatId, "Welcome to Laptop Manager", expertKeyboard);
-  return bot.sendMessage(chatId, "Welcome to Laptop Manager", normalKeyboard);
+  if (groupType === "expert" || (groupType && groupType.startsWith("cg_"))) return bot.sendMessage(chatId, "👋 Welcome to Laptop Manager\n\n💻 Choose an option below to get started.", expertKeyboard);
+  return bot.sendMessage(chatId, "👋 Welcome to Laptop Manager\n\n💻 Choose an option below to get started.", normalKeyboard);
 });
 
 // ─── MESSAGE HANDLER ─────────────────────────────────────────────────────────
@@ -458,7 +486,7 @@ bot.on("message", async (msg) => {
   const text = (msg.text || "").trim();
   const chatId = msg.chat.id;
   const userId = msg.from.id;
-  const lower = text.toLowerCase();
+  const lower = text.replace(/^(?:📥|💻|ℹ️|📤|📋|🆘|🛠️|🖥️) (?=(?:Request Laptop|My Laptop|About Laptop|Return Laptop|View Queue|Admin Help|Admin Controls|Choose a Laptop)$)/, "").toLowerCase();
   const username = msg.from.username ? `@${msg.from.username}` : msg.from.first_name;
   const firstName = msg.from.first_name || "";
   const isAdmin = (ADMIN_IDS.includes(userId) || SUPER_ADMIN_IDS.includes(userId));
@@ -470,8 +498,8 @@ bot.on("message", async (msg) => {
 
   if (lower === "about laptop" || lower === "/about") {
     const l=await db().get(`SELECT * FROM laptops WHERE assigned_to=? AND status='assigned'`,[userId]);
-    if(!l)return bot.sendMessage(chatId,"You do not have an assigned laptop.");
-    try {await bot.sendMessage(userId,await laptopDetails(l),{protect_content:true});}catch{await notifyNeedsStart(chatId,username);}return;
+    if(!l)return bot.sendMessage(chatId,"ℹ️ You do not have an assigned laptop.");
+    try {await bot.sendMessage(userId,await laptopDetails(l),{protect_content:false});}catch{await notifyNeedsStart(chatId,username);}return;
   }
   if (msg.chat.type === "private" && !isAdmin) {
     return bot.sendMessage(chatId, "⚠️ Please use the group chat to interact with the bot.");
@@ -520,9 +548,9 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
     const state=adminState[userId];
     if(state.action==="details_search")return detailsList(userId,0,text);
     if(state.action==="details_edit"){
-      if(text.length>1500)return bot.sendMessage(userId,"Maximum 1500 characters.");
+      if(text.length>1500)return bot.sendMessage(userId,"⚠️ Maximum 1500 characters.");
       const value=text==="/clear"?"":text;
-      if(state.field==="profile"&&value){try{const u=new URL(value);if(u.protocol!=="https:"||!(["docs.google.com","drive.google.com","sites.google.com","forms.gle"].includes(u.hostname)))throw Error();}catch{return bot.sendMessage(userId,"Enter a valid HTTPS Google profile link or /clear.");}}
+      if(state.field==="profile"&&value){try{const u=new URL(value);if(u.protocol!=="https:"||!(["docs.google.com","drive.google.com","sites.google.com","forms.gle"].includes(u.hostname)))throw Error();}catch{return bot.sendMessage(userId,"✍️ Enter a valid HTTPS Google profile link or /clear.");}}
       const l=await db().get(`SELECT * FROM laptops WHERE id=?`,[state.id]);if(!l)return sendAdminPanel(userId);
       await db().run(`INSERT INTO laptop_details(laptop_id) VALUES (?) ON CONFLICT(laptop_id) DO NOTHING`,[state.id]);
       const field=state.field==="profile"?"profile":"websites";
@@ -543,7 +571,7 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
       }
       const buttons = laptops.map(l => ([{ text: `❌ ${l.name} (${l.status} - ${l.group_type})`, callback_data: `remove_${l.id}` }]));
       buttons.push([{ text: "🚫 Cancel", callback_data: "cancel" }]);
-      return bot.sendMessage(userId, `Select a laptop to put in stasis:`, { reply_markup: { inline_keyboard: buttons } });
+      return bot.sendMessage(userId, `📋 Select a laptop to put in stasis:`, { reply_markup: { inline_keyboard: buttons } });
     }
 
     if (adminState[userId].action === "awaiting_laptop_name") {
@@ -567,7 +595,7 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
       }
       const buttons = laptops.map(l => ([{ text: `🗑 ${l.name} (${l.status} - ${l.group_type})`, callback_data: `confirmdelete_${l.id}` }]));
       buttons.push([{ text: "🚫 Cancel", callback_data: "cancel" }]);
-      return bot.sendMessage(userId, `Select a laptop to delete:`, { reply_markup: { inline_keyboard: buttons } });
+      return bot.sendMessage(userId, `📋 Select a laptop to delete:`, { reply_markup: { inline_keyboard: buttons } });
     }
 
     if (adminState[userId].action === "awaiting_password_search") {
@@ -584,7 +612,7 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
         return [{ text: `${online} ${l.name}`, callback_data: `showpw_${l.id}` }];
       });
       buttons.push([{ text: "🚫 Cancel", callback_data: "cancel" }]);
-      return bot.sendMessage(userId, `Select a laptop to view password:`, { reply_markup: { inline_keyboard: buttons } });
+      return bot.sendMessage(userId, `📋 Select a laptop to view password:`, { reply_markup: { inline_keyboard: buttons } });
     }
 
     if (adminState[userId].action === "awaiting_deactivate_search") {
@@ -601,7 +629,7 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
         return [{ text: `${online} ${l.name}`, callback_data: `sec_do_deactivate_${l.id}` }];
       });
       buttons.push([{ text: "🚫 Cancel", callback_data: "cancel" }]);
-      return bot.sendMessage(userId, `Select a laptop to deactivate advanced security:`, { reply_markup: { inline_keyboard: buttons } });
+      return bot.sendMessage(userId, `📋 Select a laptop to deactivate advanced security:`, { reply_markup: { inline_keyboard: buttons } });
     }
 
     if (adminState[userId].action === "awaiting_logs_search") {
@@ -613,9 +641,9 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
         await bot.sendMessage(userId, `⚠️ No laptops found matching "${text}".`);
         return sendAdminPanel(userId);
       }
-      const buttons = laptops.map(l => ([{ text: l.name, callback_data: `showlogs_${l.id}` }]));
+      const buttons = laptops.map(l => ([{ text: `💻 ${l.name}`, callback_data: `showlogs_${l.id}` }]));
       buttons.push([{ text: "🚫 Cancel", callback_data: "cancel" }]);
-      return bot.sendMessage(userId, `Select a laptop to view logs:`, { reply_markup: { inline_keyboard: buttons } });
+      return bot.sendMessage(userId, `📋 Select a laptop to view logs:`, { reply_markup: { inline_keyboard: buttons } });
     }
 
     if (adminState[userId].action === "awaiting_security_name") {
@@ -633,9 +661,9 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
       }
 
 
-      const buttons = matches.map(l => ([{ text: l.name, callback_data: `sec_pick_laptop_${l.id}_${rustdesk_id}` }]));
+      const buttons = matches.map(l => ([{ text: `💻 ${l.name}`, callback_data: `sec_pick_laptop_${l.id}_${rustdesk_id}` }]));
       buttons.push([{ text: "🚫 Cancel", callback_data: "cancel" }]);
-      return bot.sendMessage(userId, `Select the laptop to link:`, { reply_markup: { inline_keyboard: buttons } });
+      return bot.sendMessage(userId, `📋 Select the laptop to link:`, { reply_markup: { inline_keyboard: buttons } });
     }
 
     if (adminState[userId].action === "awaiting_audit_date") {
@@ -707,7 +735,7 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
       buttons.push([{ text: "🔍 Search Again", callback_data: "force_assign" }]);
       buttons.push([{ text: "🚫 Cancel", callback_data: "cancel" }]);
       delete adminState[userId];
-      return bot.sendMessage(userId, `Select a user:`, { reply_markup: { inline_keyboard: buttons } });
+      return bot.sendMessage(userId, `📋 Select a user:`, { reply_markup: { inline_keyboard: buttons } });
     }
   }
 
@@ -726,7 +754,7 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
         if (existing) return bot.sendMessage(chatId, `⚠️ You already have: ${existing.name}`);
         const expertLaptops = await db().all(`SELECT * FROM laptops WHERE status = 'available' AND group_type = 'expert'`);
         if (!expertLaptops.length) return bot.sendMessage(chatId, "⏳ No expert laptops available. Please try again later.");
-        const buttons = expertLaptops.map(l => ([{ text: l.name, callback_data: `expert_pick_${l.id}` }]));
+        const buttons = expertLaptops.map(l => ([{ text: `💻 ${l.name}`, callback_data: `expert_pick_${l.id}` }]));
         return bot.sendMessage(chatId, "🖥 Select a laptop:", { reply_markup: { inline_keyboard: buttons } });
       } catch (err) {
         console.log("EXPERT CHOOSE ERROR:", err);
@@ -828,7 +856,7 @@ await bot.sendMessage(ADMIN_HELP_GROUP_ID, helpMsg, { parse_mode: "HTML" });
         if (existing) return bot.sendMessage(chatId, `⚠️ You already have: ${existing.name}`);
         const laptops = await db().all(`SELECT * FROM laptops WHERE status = 'available' AND group_type = ?`, [groupType]);
         if (!laptops.length) return bot.sendMessage(chatId, "⏳ No laptops available. Please try again later.");
-        const buttons = laptops.map(l => ([{ text: l.name, callback_data: `cg_pick_${l.id}` }]));
+        const buttons = laptops.map(l => ([{ text: `💻 ${l.name}`, callback_data: `cg_pick_${l.id}` }]));
         return bot.sendMessage(chatId, "🖥 Select a laptop:", { reply_markup: { inline_keyboard: buttons } });
       } catch (err) {
         console.log("CG CHOOSE ERROR:", err);
@@ -973,10 +1001,10 @@ bot.on("callback_query", async (callbackQuery) => {
 
   if (!isAdmin || callbackQuery.message.chat.type !== "private") return;
   if(data==="details_menu")return detailsList(userId);
-  if(data==="details_search"){adminState[userId]={action:"details_search"};return bot.sendMessage(userId,"Type part of the laptop name.");}
+  if(data==="details_search"){adminState[userId]={action:"details_search"};return bot.sendMessage(userId,"🔍 Type part of the laptop name.");}
   if(data.startsWith("details_page_"))return detailsList(userId,Number(data.split("_")[2]),adminState[userId]?.query||"");
-  if(data.startsWith("details_pick_")){const id=Number(data.split("_")[2]);const l=await db().get(`SELECT * FROM laptops WHERE id=?`,[id]);if(!l)return detailsList(userId);return bot.sendMessage(userId,await laptopDetails(l),{reply_markup:{inline_keyboard:[[{text:"Edit websites",callback_data:`details_edit_websites_${id}`}],[{text:"Edit profile",callback_data:`details_edit_profile_${id}`}],cancelButton]}});}
-  if(data.startsWith("details_edit_")){const [, ,field,id]=data.split("_");adminState[userId]={action:"details_edit",field,id:Number(id)};return bot.sendMessage(userId,"Enter new value, or /clear to remove it.");}
+  if(data.startsWith("details_pick_")){const id=Number(data.split("_")[2]);const l=await db().get(`SELECT * FROM laptops WHERE id=?`,[id]);if(!l)return detailsList(userId);return bot.sendMessage(userId,await laptopDetails(l),{reply_markup:{inline_keyboard:[[{text:"🌐 Edit websites",callback_data:`details_edit_websites_${id}`}],[{text:"🔗 Edit profile",callback_data:`details_edit_profile_${id}`}],cancelButton]}});}
+  if(data.startsWith("details_edit_")){const [, ,field,id]=data.split("_");adminState[userId]={action:"details_edit",field,id:Number(id)};return bot.sendMessage(userId,"✍️ Enter new value, or /clear to remove it.");}
 
   if (data === "cancel") {
     delete adminState[userId];
@@ -1007,9 +1035,9 @@ bot.on("callback_query", async (callbackQuery) => {
     const groupLabel = await getGroupName(targetGroup);
     const stasisLaptops = await db().all(`SELECT * FROM laptops WHERE status = 'stasis'`);
     if (!stasisLaptops.length) { await bot.sendMessage(userId, "📭 No laptops in stasis."); return sendAdminPanel(userId); }
-    const buttons = stasisLaptops.map(l => ([{ text: l.name, callback_data: `deploy_${targetGroup}_${l.id}` }]));
+    const buttons = stasisLaptops.map(l => ([{ text: `💻 ${l.name}`, callback_data: `deploy_${targetGroup}_${l.id}` }]));
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, `Select a laptop to deploy to ${groupLabel}:`, { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, `📋 Select a laptop to deploy to ${groupLabel}:`, { reply_markup: { inline_keyboard: buttons } });
   }
 
   if (data.startsWith("deploy_")) {
@@ -1036,8 +1064,8 @@ bot.on("callback_query", async (callbackQuery) => {
   if (data.startsWith("remove_") && !data.startsWith("remove_laptop")) {
     const laptopId = parseInt(data.split("_")[1]);
     const laptop = await db().get(`SELECT * FROM laptops WHERE id = ?`, [laptopId]);
-    if(!laptop || laptopLocks.has(laptopId))return bot.sendMessage(userId,"Laptop missing or busy.");
-    if(laptop.advanced_security){try{await rotate(laptop);}catch{return bot.sendMessage(userId,"Access rotation failed. Action blocked; contact security administrator.");}}
+    if(!laptop || laptopLocks.has(laptopId))return bot.sendMessage(userId,"⚠️ Laptop missing or busy.");
+    if(laptop.advanced_security){try{await rotate(laptop);}catch{return bot.sendMessage(userId,"🔒 Access rotation failed. Action blocked; contact security administrator.");}}
     if (laptop.assigned_to) {
       const assignedUsername = laptop.assigned_username || `User ${laptop.assigned_to}`;
       const targetGroupId = laptop.group_type === "expert" ? EXPERT_GROUP_CHAT_ID : GROUP_CHAT_ID;
@@ -1050,12 +1078,40 @@ bot.on("callback_query", async (callbackQuery) => {
     return sendAdminPanel(userId);
   }
 
+  if (data === 'recover_list') {
+    if(!isAdmin)return;
+    const rows=await db().all(`SELECT * FROM laptops WHERE status='offline'`);
+    return bot.sendMessage(userId,'📋 Select offline laptop:',{reply_markup:{inline_keyboard:[...rows.map(l=>[{text:`💻 ${l.name}`,callback_data:`recover_pick_${l.id}`}]),cancelButton]}});
+  }
+  if(data.startsWith('recover_pick_')) {
+    if(!isAdmin)return;
+    const id=Number(data.split('_')[2]);
+    return bot.sendMessage(userId,'🛠️ Recover online (requires verified rotation for secured laptops), or release worker now:',{reply_markup:{inline_keyboard:[[{text:'🟢 Recover online',callback_data:`recover_online_${id}`}],[{text:'📤 Force return',callback_data:`recover_return_${id}`}],cancelButton]}});
+  }
+  if(data.startsWith('recover_online_')||data.startsWith('recover_return_')) {
+    if(!isAdmin)return;
+    const id=Number(data.split('_')[2]);const l=await db().get(`SELECT * FROM laptops WHERE id=? AND status='offline'`,[id]);
+    if(!l||laptopLocks.has(id))return bot.sendMessage(userId,'⚠️ Laptop missing or busy.');
+    if(data.startsWith('recover_return_')) {
+      if(!l.assigned_to)return bot.sendMessage(userId,'ℹ️ No assigned worker.');
+      await handleLaptopReturn(l,null);await logAdminAction(userId,username,'Force Return',l.name);
+      return bot.sendMessage(userId,'Worker released. Laptop stays offline if rotation is pending.');
+    }
+    await db().run(`UPDATE laptops SET offline_reason='agent' WHERE id=?`,[id]);
+    if(l.advanced_security) { if(relay.isConnected(l.rustdesk_id))await recoverAgentLaptops(l.rustdesk_id); }
+    else await db().run(`UPDATE laptops SET status=CASE WHEN assigned_to IS NOT NULL THEN 'assigned' WHEN group_type='stasis' THEN 'stasis' ELSE 'available' END,offline_reason=NULL,rotation_pending=0 WHERE id=?`,[id]);
+    await logAdminAction(userId,username,'Recover Offline',l.name);
+    const updated=await db().get(`SELECT status FROM laptops WHERE id=?`,[id]);
+    return bot.sendMessage(userId,`${l.name}: ${updated.status}.`);
+  }
+
   if (data === "offline_menu") {
     return bot.sendMessage(userId, "🔌 Offline menu:", {
       reply_markup: {
         inline_keyboard: [
           [{ text: "➕ Add to Offline", callback_data: "add_offline" }],
           [{ text: "♻️ Restore to Stasis", callback_data: "restore_offline" }],
+          [{ text: "🟢 Recover / Force Return", callback_data: "recover_list" }],
           cancelButton
         ]
       }
@@ -1067,21 +1123,21 @@ bot.on("callback_query", async (callbackQuery) => {
     if (!laptops.length) { await bot.sendMessage(userId, "📭 No laptops to put offline."); return sendAdminPanel(userId); }
     const buttons = laptops.map(l => ([{ text: `🔌 ${l.name} (${l.status} - ${l.group_type})`, callback_data: `offline_${l.id}` }]));
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, "Select a laptop to put offline:", { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, "📋 Select a laptop to put offline:", { reply_markup: { inline_keyboard: buttons } });
   }
 
   if (data.startsWith("offline_") && !data.startsWith("offline_menu")) {
     const laptopId = parseInt(data.split("_")[1]);
     const laptop = await db().get(`SELECT * FROM laptops WHERE id = ?`, [laptopId]);
-    if(!laptop || laptopLocks.has(laptopId))return bot.sendMessage(userId,"Laptop missing or busy.");
-    if(laptop.advanced_security){try{await rotate(laptop);}catch{return bot.sendMessage(userId,"Access rotation failed. Action blocked; contact security administrator.");}}
+    if(!laptop || laptopLocks.has(laptopId))return bot.sendMessage(userId,"⚠️ Laptop missing or busy.");
+    if(laptop.advanced_security){try{await rotate(laptop);}catch{return bot.sendMessage(userId,"🔒 Access rotation failed. Action blocked; contact security administrator.");}}
     if (laptop.assigned_to) {
       const assignedUsername = laptop.assigned_username || `User ${laptop.assigned_to}`;
       const targetGroupId = laptop.group_type === "expert" ? EXPERT_GROUP_CHAT_ID : GROUP_CHAT_ID;
       await bot.sendMessage(targetGroupId, `⚠️ ${assignedUsername} has been removed from ${laptop.name}. The laptop is going offline.`);
       if (laptop.group_type !== "expert") await bot.sendMessage(GROUP_CHAT_ID_2, `⚠️ ${assignedUsername} has been removed from ${laptop.name}. The laptop is going offline.`);
     }
-    await db().run(`UPDATE laptops SET status = 'offline', assigned_to = NULL, assigned_username = NULL, assigned_at = NULL WHERE id = ?`, [laptopId]);
+    await db().run(`UPDATE laptops SET status = 'offline', offline_reason='manual', assigned_to = NULL, assigned_username = NULL, assigned_at = NULL WHERE id = ?`, [laptopId]);
     await logAdminAction(userId,username,"Put Offline",laptop.name);
     await bot.sendMessage(userId, `✅ ${laptop.name} is now offline.`);
     return sendAdminPanel(userId);
@@ -1092,15 +1148,15 @@ bot.on("callback_query", async (callbackQuery) => {
     if (!offlineLaptops.length) { await bot.sendMessage(userId, "📭 No offline laptops."); return sendAdminPanel(userId); }
     const buttons = offlineLaptops.map(l => ([{ text: `♻️ ${l.name}`, callback_data: `restoreoffline_${l.id}` }]));
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, "Select a laptop to restore to stasis:", { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, "📋 Select a laptop to restore to stasis:", { reply_markup: { inline_keyboard: buttons } });
   }
 
   if (data.startsWith("restoreoffline_")) {
     const laptopId = parseInt(data.split("_")[1]);
     const laptop = await db().get(`SELECT * FROM laptops WHERE id = ?`, [laptopId]);
-    if(!laptop || laptopLocks.has(laptopId))return bot.sendMessage(userId,"Laptop missing or busy.");
-    if(laptop.advanced_security){try{await rotate(laptop);}catch{return bot.sendMessage(userId,"Access rotation failed. Action blocked; contact security administrator.");}}
-    await db().run(`UPDATE laptops SET status = 'stasis', group_type = 'stasis', assigned_to=NULL, assigned_username=NULL, assigned_at=NULL WHERE id = ?`, [laptopId]);
+    if(!laptop || laptopLocks.has(laptopId))return bot.sendMessage(userId,"⚠️ Laptop missing or busy.");
+    if(laptop.advanced_security){try{await rotate(laptop);}catch{return bot.sendMessage(userId,"🔒 Access rotation failed. Action blocked; contact security administrator.");}}
+    await db().run(`UPDATE laptops SET status = 'stasis', offline_reason=NULL, rotation_pending=0, group_type = 'stasis', assigned_to=NULL, assigned_username=NULL, assigned_at=NULL WHERE id = ?`, [laptopId]);
     await logAdminAction(userId,username,"Restore Offline",laptop.name);
     await bot.sendMessage(userId, `✅ ${laptop.name} restored to stasis.`);
     return sendAdminPanel(userId);
@@ -1109,9 +1165,9 @@ bot.on("callback_query", async (callbackQuery) => {
   if (data === "transfer_menu") {
     const customGroups = await db().all(`SELECT * FROM custom_groups ORDER BY id ASC`);
     const buttons = [
-      [{ text: "Normal Group", callback_data: "transfer_from_normal" }],
-      [{ text: "Expert Group", callback_data: "transfer_from_expert" }],
-      ...customGroups.map(cg => ([{ text: cg.name, callback_data: `transfer_from_cg_${cg.id}` }])),
+      [{ text: "👥 Normal Group", callback_data: "transfer_from_normal" }],
+      [{ text: "🎓 Expert Group", callback_data: "transfer_from_expert" }],
+      ...customGroups.map(cg => ([{ text: `👥 ${cg.name}`, callback_data: `transfer_from_cg_${cg.id}` }])),
       cancelButton
     ];
     return bot.sendMessage(userId, "🔄 Transfer — select source group:", { reply_markup: { inline_keyboard: buttons } });
@@ -1126,11 +1182,11 @@ bot.on("callback_query", async (callbackQuery) => {
     const fromLabel = await getGroupName(fromGroup);
     const customGroups = await db().all(`SELECT * FROM custom_groups ORDER BY id ASC`);
     const buttons = [];
-    if (fromGroup !== "normal") buttons.push([{ text: "Normal Group", callback_data: `transfer_to_normal_${fromGroup}` }]);
-    if (fromGroup !== "expert") buttons.push([{ text: "Expert Group", callback_data: `transfer_to_expert_${fromGroup}` }]);
+    if (fromGroup !== "normal") buttons.push([{ text: "👥 Normal Group", callback_data: `transfer_to_normal_${fromGroup}` }]);
+    if (fromGroup !== "expert") buttons.push([{ text: "🎓 Expert Group", callback_data: `transfer_to_expert_${fromGroup}` }]);
     for (const cg of customGroups) {
       if (fromGroup !== `cg_${cg.id}`) {
-        buttons.push([{ text: cg.name, callback_data: `transfer_to_cg_${cg.id}_${fromGroup}` }]);
+        buttons.push([{ text: `👥 ${cg.name}`, callback_data: `transfer_to_cg_${cg.id}_${fromGroup}` }]);
       }
     }
     buttons.push(cancelButton);
@@ -1154,10 +1210,10 @@ bot.on("callback_query", async (callbackQuery) => {
     const laptops = await db().all(`SELECT * FROM laptops WHERE status = 'available' AND group_type = ?`, [fromGroup]);
     if (!laptops.length) { await bot.sendMessage(userId, `📭 No available laptops in ${fromLabel}.`); return sendAdminPanel(userId); }
     adminState[userId] = { action: "transferring", fromGroup, toGroup, selected: [] };
-    const buttons = laptops.map(l => ([{ text: l.name, callback_data: `tselect_${l.id}` }]));
+    const buttons = laptops.map(l => ([{ text: `💻 ${l.name}`, callback_data: `tselect_${l.id}` }]));
     buttons.push([{ text: "✅ Confirm Transfer", callback_data: "transfer_confirm" }]);
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, `Select laptops to transfer from ${fromLabel} to ${toLabel}:\n\nSelected: none`, { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, `📋 Select laptops to transfer from ${fromLabel} to ${toLabel}:\n\nSelected: none`, { reply_markup: { inline_keyboard: buttons } });
   }
 
   // Legacy direct transfer callbacks (kept for safety)
@@ -1167,10 +1223,10 @@ bot.on("callback_query", async (callbackQuery) => {
     const laptops = await db().all(`SELECT * FROM laptops WHERE status = 'available' AND group_type = ?`, [fromGroup]);
     if (!laptops.length) { await bot.sendMessage(userId, `📭 No available laptops in ${fromGroup} group.`); return sendAdminPanel(userId); }
     adminState[userId] = { action: "transferring", fromGroup, toGroup, selected: [] };
-    const buttons = laptops.map(l => ([{ text: l.name, callback_data: `tselect_${l.id}` }]));
+    const buttons = laptops.map(l => ([{ text: `💻 ${l.name}`, callback_data: `tselect_${l.id}` }]));
     buttons.push([{ text: "✅ Confirm Transfer", callback_data: "transfer_confirm" }]);
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, `Select laptops to transfer from ${fromGroup} to ${toGroup}:\n\nSelected: none`, { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, `📋 Select laptops to transfer from ${fromGroup} to ${toGroup}:\n\nSelected: none`, { reply_markup: { inline_keyboard: buttons } });
   }
 
   if (data.startsWith("tselect_")) {
@@ -1185,7 +1241,7 @@ bot.on("callback_query", async (callbackQuery) => {
     buttons.push([{ text: "✅ Confirm Transfer", callback_data: "transfer_confirm" }]);
     buttons.push(cancelButton);
     return bot.editMessageText(
-      `Select laptops to transfer:\n\nSelected: ${selectedNames.length ? selectedNames.join(", ") : "none"}`,
+      `📋 Select laptops to transfer:\n\nSelected: ${selectedNames.length ? selectedNames.join(", ") : "none"}`,
       { chat_id: userId, message_id: callbackQuery.message.message_id, reply_markup: { inline_keyboard: buttons } }
     );
   }
@@ -1308,7 +1364,7 @@ bot.on("callback_query", async (callbackQuery) => {
     if (!laptops.length) { await bot.sendMessage(userId, `📭 No laptops${statusFilter !== "all" ? ` with status: ${statusFilter}` : ""}.`); return sendAdminPanel(userId); }
     const buttons = laptops.map(l => ([{ text: `🗑 ${l.name} (${l.status} - ${l.group_type})`, callback_data: `confirmdelete_${l.id}` }]));
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, `Select a laptop to delete:`, { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, `📋 Select a laptop to delete:`, { reply_markup: { inline_keyboard: buttons } });
   }
 
   if (data.startsWith("confirmdelete_")) {
@@ -1323,8 +1379,8 @@ bot.on("callback_query", async (callbackQuery) => {
   if (data.startsWith("dodelete_")) {
     const laptopId = parseInt(data.split("_")[1]);
     const laptop = await db().get(`SELECT * FROM laptops WHERE id = ?`, [laptopId]);
-    if(!laptop || laptopLocks.has(laptopId))return bot.sendMessage(userId,"Laptop missing or busy.");
-    if(laptop.advanced_security){try{await rotate(laptop);}catch{return bot.sendMessage(userId,"Access rotation failed. Action blocked; contact security administrator.");}}
+    if(!laptop || laptopLocks.has(laptopId))return bot.sendMessage(userId,"⚠️ Laptop missing or busy.");
+    if(laptop.advanced_security){try{await rotate(laptop);}catch{return bot.sendMessage(userId,"🔒 Access rotation failed. Action blocked; contact security administrator.");}}
     if (laptop.assigned_to) {
       const targetGroupId = laptop.group_type === "expert" ? EXPERT_GROUP_CHAT_ID : GROUP_CHAT_ID;
       await bot.sendMessage(targetGroupId, `⚠️ ${laptop.assigned_username || `User ${laptop.assigned_to}`} has been removed from ${laptop.name}. The laptop has been deleted.`);
@@ -1349,28 +1405,28 @@ bot.on("callback_query", async (callbackQuery) => {
 
     let statusMsg = "📊 LAPTOP STATUS\n\n";
     statusMsg += "💻 Normal — Assigned:\n";
-    statusMsg += normalAssigned.length ? normalAssigned.map((l, i) => `${i + 1}. ${l.name} → ${l.assigned_username || `User ${l.assigned_to}`} (${formatLogTime(l.assigned_at)})`).join("\n") + "\n" : "None\n";
+    statusMsg += normalAssigned.length ? normalAssigned.map((l, i) => `${i + 1}. ${l.name} → ${l.assigned_username || `User ${l.assigned_to}`} (${formatLogTime(l.assigned_at)})`).join("\n") + "\n" : "— None\n";
     statusMsg += "\n✅ Normal — Available:\n";
-    statusMsg += normalAvailable.length ? normalAvailable.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "None\n";
+    statusMsg += normalAvailable.length ? normalAvailable.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "— None\n";
     statusMsg += "\n🎓 Expert — Assigned:\n";
-    statusMsg += expertAssigned.length ? expertAssigned.map((l, i) => `${i + 1}. ${l.name} → ${l.assigned_username || `User ${l.assigned_to}`} (${formatLogTime(l.assigned_at)})`).join("\n") + "\n" : "None\n";
+    statusMsg += expertAssigned.length ? expertAssigned.map((l, i) => `${i + 1}. ${l.name} → ${l.assigned_username || `User ${l.assigned_to}`} (${formatLogTime(l.assigned_at)})`).join("\n") + "\n" : "— None\n";
     statusMsg += "\n✅ Expert — Available:\n";
-    statusMsg += expertAvailable.length ? expertAvailable.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "None\n";
+    statusMsg += expertAvailable.length ? expertAvailable.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "— None\n";
 
     for (const cg of customGroups) {
       const groupType = `cg_${cg.id}`;
       const cgAssigned  = await db().all(`SELECT * FROM laptops WHERE status = 'assigned' AND group_type = ?`, [groupType]);
       const cgAvailable = await db().all(`SELECT * FROM laptops WHERE status = 'available' AND group_type = ?`, [groupType]);
       statusMsg += `\n👥 ${cg.name} — Assigned:\n`;
-      statusMsg += cgAssigned.length ? cgAssigned.map((l, i) => `${i + 1}. ${l.name} → ${l.assigned_username || `User ${l.assigned_to}`} (${formatLogTime(l.assigned_at)})`).join("\n") + "\n" : "None\n";
+      statusMsg += cgAssigned.length ? cgAssigned.map((l, i) => `${i + 1}. ${l.name} → ${l.assigned_username || `User ${l.assigned_to}`} (${formatLogTime(l.assigned_at)})`).join("\n") + "\n" : "— None\n";
       statusMsg += `\n✅ ${cg.name} — Available:\n`;
-      statusMsg += cgAvailable.length ? cgAvailable.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "None\n";
+      statusMsg += cgAvailable.length ? cgAvailable.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "— None\n";
     }
 
     statusMsg += "\n📦 In Stasis:\n";
-    statusMsg += stasis.length ? stasis.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "None\n";
+    statusMsg += stasis.length ? stasis.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "— None\n";
     statusMsg += "\n🔌 Offline:\n";
-    statusMsg += offline.length ? offline.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "None\n";
+    statusMsg += offline.length ? offline.map((l, i) => `${i + 1}. ${l.name}`).join("\n") + "\n" : "— None\n";
 
     // Split into chunks if message exceeds Telegram's 4096 char limit
     const chunks = [];
@@ -1403,10 +1459,10 @@ bot.on("callback_query", async (callbackQuery) => {
       parse_mode: "Markdown",
       reply_markup: {
         inline_keyboard: [
-          [{ text: "Last 3 Days", callback_data: `logs_range_${laptopId}_3` }],
-          [{ text: "Last 7 Days", callback_data: `logs_range_${laptopId}_7` }],
-          [{ text: "Last 30 Days", callback_data: `logs_range_${laptopId}_30` }],
-          [{ text: "All Time", callback_data: `logs_range_${laptopId}_0` }],
+          [{ text: "📅 Last 3 Days", callback_data: `logs_range_${laptopId}_3` }],
+          [{ text: "📅 Last 7 Days", callback_data: `logs_range_${laptopId}_7` }],
+          [{ text: "📅 Last 30 Days", callback_data: `logs_range_${laptopId}_30` }],
+          [{ text: "🗓️ All Time", callback_data: `logs_range_${laptopId}_0` }],
           [{ text: "🚫 Cancel", callback_data: "cancel" }]
         ]
       }
@@ -1498,7 +1554,7 @@ bot.on("callback_query", async (callbackQuery) => {
     if (!groups.length) { await bot.sendMessage(userId, "📭 No custom groups to remove."); return sendAdminPanel(userId); }
     const buttons = groups.map(g => ([{ text: `🗑 ${g.name}`, callback_data: `group_delete_${g.id}` }]));
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, "Select a group to remove:", { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, "📋 Select a group to remove:", { reply_markup: { inline_keyboard: buttons } });
   }
 
   if (data.startsWith("group_delete_") && !data.startsWith("group_confirm_delete_")) {
@@ -1610,7 +1666,7 @@ bot.on("callback_query", async (callbackQuery) => {
     const laptopId = parseInt(data.replace("showpw_", ""));
     const l = await db().get(`SELECT * FROM laptops WHERE id = ?`, [laptopId]);
     const online = l.rustdesk_id && relay.isConnected(l.rustdesk_id) ? "🟢" : "🔴";
-    const msg = `${online} *${escapeMarkdown(l.name)}*\nID: \`${l.rustdesk_id || "not linked"}\`\nPassword: \`${l.rustdesk_password || "unknown"}\``;
+    const msg = `${online} *${escapeMarkdown(l.name)}*\n🆔 ID: \`${l.rustdesk_id || "not linked"}\`\n🔑 Password: \`${l.rustdesk_password || "unknown"}\``;
     await bot.sendMessage(userId, msg, { parse_mode: "Markdown" });
     await logAdminAction(userId, username, "View Password", l.name);
     return sendAdminPanel(userId);
@@ -1675,7 +1731,7 @@ if (data === "sec_link_agent") {
     }
     if (!buttons.length) { await bot.sendMessage(userId, "✅ All agents are already linked."); return sendAdminPanel(userId); }
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, "Select an unlinked agent:", { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, "📋 Select an unlinked agent:", { reply_markup: { inline_keyboard: buttons } });
   }
 
   if (data === "sec_show_linked") {
@@ -1689,7 +1745,7 @@ if (data === "sec_link_agent") {
     }
     if (!buttons.length) { await bot.sendMessage(userId, "⚠️ No linked agents found."); return sendAdminPanel(userId); }
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, "Select a linked agent to relink:", { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, "📋 Select a linked agent to relink:", { reply_markup: { inline_keyboard: buttons } });
   }
 
   if (data.startsWith("sec_pick_agent_")) {
@@ -1728,7 +1784,7 @@ if (data === "sec_link_agent") {
       return [{ text: `${online} ${l.name} (${l.rustdesk_id})`, callback_data: `sec_do_activate_${l.id}` }];
     });
     buttons.push(cancelButton);
-    return bot.sendMessage(userId, "Select a laptop to activate advanced security:", { reply_markup: { inline_keyboard: buttons } });
+    return bot.sendMessage(userId, "📋 Select a laptop to activate advanced security:", { reply_markup: { inline_keyboard: buttons } });
   }
 
   if (data.startsWith("sec_do_activate_")) {
@@ -1791,10 +1847,10 @@ if (data === "sec_link_agent") {
     return bot.sendMessage(userId, `📜 ${adminLabel} — select time range:`, {
       reply_markup: {
         inline_keyboard: [
-          [{ text: "Today", callback_data: `auditrange_today_${targetAdminId}` }],
-          [{ text: "Yesterday", callback_data: `auditrange_yesterday_${targetAdminId}` }],
-          [{ text: "Past 7 Days", callback_data: `auditrange_7days_${targetAdminId}` }],
-          [{ text: "Past 14 Days", callback_data: `auditrange_14days_${targetAdminId}` }],
+          [{ text: "📅 Today", callback_data: `auditrange_today_${targetAdminId}` }],
+          [{ text: "📅 Yesterday", callback_data: `auditrange_yesterday_${targetAdminId}` }],
+          [{ text: "📅 Past 7 Days", callback_data: `auditrange_7days_${targetAdminId}` }],
+          [{ text: "📅 Past 14 Days", callback_data: `auditrange_14days_${targetAdminId}` }],
           [{ text: "📅 Pick a Date", callback_data: `auditrange_pickdate_${targetAdminId}` }],
           cancelButton
         ]
@@ -1850,6 +1906,6 @@ http.createServer((req, res) => {
   res.end("Bot is running");
 }).listen(process.env.PORT || 3000);
 
-ready.then(()=>bot.startPolling()).catch(e=>{console.error("Startup failed",e.message);process.exit(1)});
+ready.then(()=>{setInterval(async()=>{try{for(const a of relay.getConnectedAgents())await recoverAgentLaptops(a.rustdesk_id);}catch(e){console.error('Recovery scan',e.message);}},30000).unref();return bot.startPolling();}).catch(e=>{console.error("Startup failed",e.message);process.exit(1)});
 bot.on("polling_error", (err) => { console.log("Polling error:", err.message); });
 process.on("unhandledRejection", (err) => { console.log("Unhandled rejection:", err.message); });
